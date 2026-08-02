@@ -16,8 +16,6 @@ padding:
   min: 16
   max: 256
 
-security_log: "/var/log/gipnoz/security.log"
-
 timeouts:
   connect_seconds: 10
   idle_seconds: 300

@@ -19,11 +19,18 @@ func DialServer(address, sni, fingerprint string, insecureMode bool) (pb.TunnelC
 	if insecureMode {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	} else {
-		opts = append(opts, grpc.WithTransportCredentials(newUTLSCredentials(sni, fingerprint)))
+		creds, err := newUTLSCredentials(sni, fingerprint)
+		if err != nil {
+			return nil, nil, err
+		}
+		opts = append(opts, grpc.WithTransportCredentials(creds))
 	}
 	if sni != "" {
 		opts = append(opts, grpc.WithAuthority(sni))
 	}
+	opts = append(opts, grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+		return (&net.Dialer{Control: ProtectControl}).DialContext(ctx, "tcp", addr)
+	}))
 
 	conn, err := grpc.NewClient("passthrough:///"+address, opts...)
 	if err != nil {
@@ -37,11 +44,12 @@ type utlsCredentials struct {
 	clientHello *tls.ClientHelloID
 }
 
-func newUTLSCredentials(sni, fingerprint string) *utlsCredentials {
-	return &utlsCredentials{
-		sni:         sni,
-		clientHello: resolveFingerprint(fingerprint),
+func newUTLSCredentials(sni, fingerprint string) (*utlsCredentials, error) {
+	id, err := resolveFingerprint(fingerprint)
+	if err != nil {
+		return nil, err
 	}
+	return &utlsCredentials{sni: sni, clientHello: id}, nil
 }
 
 func (c *utlsCredentials) ClientHandshake(ctx context.Context, _ string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
@@ -59,16 +67,15 @@ func (c *utlsCredentials) ClientHandshake(ctx context.Context, _ string, rawConn
 
 	state := conn.ConnectionState()
 	tlsInfo := credentials.TLSInfo{State: stdtls.ConnectionState{
-		Version:                    state.Version,
-		HandshakeComplete:          state.HandshakeComplete,
-		CipherSuite:                state.CipherSuite,
-		NegotiatedProtocol:         state.NegotiatedProtocol,
-		NegotiatedProtocolIsMutual: state.NegotiatedProtocolIsMutual,
-		ServerName:                 state.ServerName,
-		PeerCertificates:           state.PeerCertificates,
-		VerifiedChains:             state.VerifiedChains,
-		OCSPResponse:               state.OCSPResponse,
-		TLSUnique:                  state.TLSUnique,
+		Version:            state.Version,
+		HandshakeComplete:  state.HandshakeComplete,
+		CipherSuite:        state.CipherSuite,
+		NegotiatedProtocol: state.NegotiatedProtocol,
+		ServerName:         state.ServerName,
+		PeerCertificates:   state.PeerCertificates,
+		VerifiedChains:     state.VerifiedChains,
+		OCSPResponse:       state.OCSPResponse,
+		TLSUnique:          state.TLSUnique,
 	}}
 	return conn, tlsInfo, nil
 }
@@ -90,11 +97,13 @@ func (c *utlsCredentials) OverrideServerName(name string) error {
 	return nil
 }
 
-func resolveFingerprint(name string) *tls.ClientHelloID {
+func resolveFingerprint(name string) (*tls.ClientHelloID, error) {
 	switch name {
+	case "", "chrome":
+		return &tls.HelloChrome_Auto, nil
 	case "firefox":
-		return &tls.HelloFirefox_Auto
+		return &tls.HelloFirefox_Auto, nil
 	default:
-		return &tls.HelloChrome_Auto
+		return nil, fmt.Errorf("tls.fingerprint: unknown fingerprint %q (chrome, firefox)", name)
 	}
 }

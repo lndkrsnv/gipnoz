@@ -2,6 +2,7 @@ package client
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,16 +22,13 @@ const (
 	repUnsupportedAt = 0x08
 )
 
-func ListenSOCKS5(listenAddr string, handler func(conn net.Conn, targetAddr string)) error {
-	lis, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return fmt.Errorf("socks5 listen: %w", err)
-	}
-	slog.Info("socks5 listening", "addr", listenAddr)
-
+func ServeSOCKS5(lis net.Listener, handler func(conn net.Conn, targetAddr string)) error {
 	for {
 		conn, err := lis.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			slog.Warn("socks5 accept error", "err", err)
 			continue
 		}
@@ -59,6 +57,19 @@ func socks5Handshake(conn net.Conn) (string, error) {
 	if _, err := io.ReadFull(conn, methods); err != nil {
 		return "", fmt.Errorf("read auth methods: %w", err)
 	}
+	offersNone := false
+	for _, m := range methods {
+		if m == authNone {
+			offersNone = true
+			break
+		}
+	}
+	if !offersNone {
+		if _, err := conn.Write([]byte{socks5Version, 0xFF}); err != nil {
+			return "", fmt.Errorf("write auth reply: %w", err)
+		}
+		return "", fmt.Errorf("no acceptable auth method")
+	}
 	if _, err := conn.Write([]byte{socks5Version, authNone}); err != nil {
 		return "", fmt.Errorf("write auth reply: %w", err)
 	}
@@ -67,14 +78,21 @@ func socks5Handshake(conn net.Conn) (string, error) {
 	if _, err := io.ReadFull(conn, req); err != nil {
 		return "", fmt.Errorf("read connect request: %w", err)
 	}
+	if req[0] != socks5Version {
+		return "", fmt.Errorf("unsupported socks version: %d", req[0])
+	}
 	if req[1] != cmdConnect {
-		sendReply(conn, repUnsupported)
+		if err := sendReply(conn, repUnsupported); err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("unsupported command: %d", req[1])
 	}
 
 	host, err := readHost(conn, req[3])
 	if err != nil {
-		sendReply(conn, repUnsupportedAt)
+		if replyErr := sendReply(conn, repUnsupportedAt); replyErr != nil {
+			return "", replyErr
+		}
 		return "", err
 	}
 
@@ -84,7 +102,9 @@ func socks5Handshake(conn net.Conn) (string, error) {
 	}
 	port := binary.BigEndian.Uint16(portBuf)
 
-	sendReply(conn, repSuccess)
+	if err := sendReply(conn, repSuccess); err != nil {
+		return "", err
+	}
 	return net.JoinHostPort(host, strconv.Itoa(int(port))), nil
 }
 
@@ -111,13 +131,19 @@ func readHost(conn net.Conn, addrType byte) (string, error) {
 		if _, err := io.ReadFull(conn, domain); err != nil {
 			return "", fmt.Errorf("read domain: %w", err)
 		}
+		if len(domain) == 0 {
+			return "", fmt.Errorf("empty domain")
+		}
 		return string(domain), nil
 	default:
 		return "", fmt.Errorf("unsupported address type: %d", addrType)
 	}
 }
 
-func sendReply(conn net.Conn, rep byte) {
+func sendReply(conn net.Conn, rep byte) error {
 	reply := []byte{socks5Version, rep, 0x00, atypIPv4, 0, 0, 0, 0, 0, 0}
-	conn.Write(reply)
+	if _, err := conn.Write(reply); err != nil {
+		return fmt.Errorf("write reply: %w", err)
+	}
+	return nil
 }

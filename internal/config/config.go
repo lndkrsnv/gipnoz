@@ -51,10 +51,9 @@ type ServerConfig struct {
 		PrivateKey string        `yaml:"private_key"`
 		Clients    []ClientEntry `yaml:"clients"`
 	} `yaml:"auth"`
-	SecurityLog string          `yaml:"security_log"`
-	Padding     PaddingConfig   `yaml:"padding"`
-	Timeouts    TimeoutConfig   `yaml:"timeouts"`
-	RateLimit   RateLimitConfig `yaml:"rate_limit"`
+	Padding   PaddingConfig   `yaml:"padding"`
+	Timeouts  TimeoutConfig   `yaml:"timeouts"`
+	RateLimit RateLimitConfig `yaml:"rate_limit"`
 }
 
 type ClientEntry struct {
@@ -81,6 +80,10 @@ func LoadClient(path string) (*ClientConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+	return ParseClient(data)
+}
+
+func ParseClient(data []byte) (*ClientConfig, error) {
 	var cfg ClientConfig
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
@@ -88,25 +91,40 @@ func LoadClient(path string) (*ClientConfig, error) {
 	if cfg.Listen.SOCKS5 == "" {
 		cfg.Listen.SOCKS5 = "127.0.0.1:1080"
 	}
+	switch cfg.TLS.Fingerprint {
+	case "", "chrome", "firefox":
+	default:
+		return nil, fmt.Errorf("tls.fingerprint: unknown fingerprint %q (chrome, firefox)", cfg.TLS.Fingerprint)
+	}
 	if cfg.TLS.Fingerprint == "" {
 		cfg.TLS.Fingerprint = "chrome"
 	}
-	if cfg.Padding.Min == 0 {
-		cfg.Padding.Min = 16
+	setTrafficDefaults(&cfg.Padding, &cfg.Timeouts)
+	if cfg.Padding.Min > cfg.Padding.Max {
+		return nil, fmt.Errorf("padding: min (%d) exceeds max (%d)", cfg.Padding.Min, cfg.Padding.Max)
 	}
-	if cfg.Padding.Max == 0 {
-		cfg.Padding.Max = 256
-	}
-	if cfg.Timeouts.ConnectSeconds == 0 {
-		cfg.Timeouts.ConnectSeconds = 10
-	}
-	if cfg.Timeouts.IdleSeconds == 0 {
-		cfg.Timeouts.IdleSeconds = 300
+	if cfg.Timeouts.ConnectSeconds < 0 || cfg.Timeouts.IdleSeconds < 0 {
+		return nil, fmt.Errorf("timeouts: negative values")
 	}
 	if cfg.Routing.Mode == "" {
-		cfg.Routing.Mode = "global"
+		cfg.Routing.Mode = "proxy-except-direct"
 	}
 	return &cfg, nil
+}
+
+func setTrafficDefaults(p *PaddingConfig, t *TimeoutConfig) {
+	if p.Min == 0 {
+		p.Min = 16
+	}
+	if p.Max == 0 {
+		p.Max = 256
+	}
+	if t.ConnectSeconds == 0 {
+		t.ConnectSeconds = 10
+	}
+	if t.IdleSeconds == 0 {
+		t.IdleSeconds = 300
+	}
 }
 
 func LoadServer(path string) (*ServerConfig, error) {
@@ -121,17 +139,15 @@ func LoadServer(path string) (*ServerConfig, error) {
 	if cfg.Listen.Address == "" {
 		cfg.Listen.Address = "127.0.0.1:8443"
 	}
-	if cfg.Padding.Min == 0 {
-		cfg.Padding.Min = 16
+	setTrafficDefaults(&cfg.Padding, &cfg.Timeouts)
+	if cfg.Padding.Min > cfg.Padding.Max {
+		return nil, fmt.Errorf("padding: min (%d) exceeds max (%d)", cfg.Padding.Min, cfg.Padding.Max)
 	}
-	if cfg.Padding.Max == 0 {
-		cfg.Padding.Max = 256
+	if cfg.Timeouts.ConnectSeconds < 0 || cfg.Timeouts.IdleSeconds < 0 {
+		return nil, fmt.Errorf("timeouts: negative values")
 	}
-	if cfg.Timeouts.ConnectSeconds == 0 {
-		cfg.Timeouts.ConnectSeconds = 10
-	}
-	if cfg.Timeouts.IdleSeconds == 0 {
-		cfg.Timeouts.IdleSeconds = 300
+	if cfg.RateLimit.MaxStreamsPerIP < 0 {
+		return nil, fmt.Errorf("rate_limit.max_streams_per_ip: negative value")
 	}
 	if cfg.RateLimit.MaxStreamsPerIP == 0 {
 		cfg.RateLimit.MaxStreamsPerIP = 64

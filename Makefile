@@ -20,7 +20,7 @@ proto:
 test:
 	go test ./...
 
-ci: vet test build
+ci: vet lint test build
 
 clean:
 	rm -rf $(BINARY_DIR)

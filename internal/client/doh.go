@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -22,13 +23,44 @@ type DoHResolver struct {
 
 func NewDoHResolver(url string) *DoHResolver {
 	return &DoHResolver{
-		url:    url,
-		client: &http.Client{Timeout: 5 * time.Second},
+		url: url,
+		client: &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				DialContext: (&net.Dialer{Timeout: 5 * time.Second, Control: ProtectControl}).DialContext,
+			},
+		},
 	}
 }
 
 func (d *DoHResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
-	reqURL := fmt.Sprintf("%s?name=%s&type=A", d.url, host)
+	types := []int{dnsRecordTypeA, dnsRecordTypeAAAA}
+	results := make([][]string, len(types))
+	errs := make([]error, len(types))
+	var wg sync.WaitGroup
+	for i, typ := range types {
+		wg.Add(1)
+		go func(i, typ int) {
+			defer wg.Done()
+			results[i], errs[i] = d.lookup(ctx, host, typ)
+		}(i, typ)
+	}
+	wg.Wait()
+
+	var addrs []string
+	for i := range types {
+		if errs[i] == nil {
+			addrs = append(addrs, results[i]...)
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("doh: no addresses found for %s", host)
+	}
+	return addrs, nil
+}
+
+func (d *DoHResolver) lookup(ctx context.Context, host string, recordType int) ([]string, error) {
+	reqURL := fmt.Sprintf("%s?name=%s&type=%d", d.url, host, recordType)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -42,7 +74,10 @@ func (d *DoHResolver) LookupHost(ctx context.Context, host string) ([]string, er
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("doh: unexpected status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
 		return nil, fmt.Errorf("doh read: %w", err)
 	}
@@ -54,12 +89,9 @@ func (d *DoHResolver) LookupHost(ctx context.Context, host string) ([]string, er
 
 	var addrs []string
 	for _, ans := range result.Answer {
-		if ans.Type == dnsRecordTypeA || ans.Type == dnsRecordTypeAAAA {
+		if ans.Type == recordType {
 			addrs = append(addrs, ans.Data)
 		}
-	}
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf("doh: no addresses found for %s", host)
 	}
 	return addrs, nil
 }
