@@ -1,14 +1,11 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"io"
-	"log/slog"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
@@ -33,9 +30,9 @@ var (
 
 type fixture struct {
 	tunnel    pb.TunnelClient
+	srv       *TunnelServer
 	clientID  ed25519.PrivateKey
 	serverPub ed25519.PublicKey
-	secBuf    *bytes.Buffer
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -50,9 +47,6 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatalf("generate server key: %v", err)
 	}
 
-	secBuf := &bytes.Buffer{}
-	secLog := slog.New(slog.NewTextHandler(secBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
-
 	clientPub := clientID.Public().(ed25519.PublicKey)
 	tunnelSrv := NewTunnelServer(TunnelServerConfig{
 		HostKey: serverID,
@@ -63,7 +57,6 @@ func newFixture(t *testing.T) *fixture {
 		PadMax:       256,
 		Replay:       crypto.NewReplayGuard(crypto.TimestampToleranceSeconds),
 		RateLimiter:  NewRateLimiter(64),
-		SecLog:       secLog,
 		SessionGrace: 100 * time.Millisecond,
 		DialTimeout:  2 * time.Second,
 		IdleTimeout:  30 * time.Second,
@@ -88,9 +81,9 @@ func newFixture(t *testing.T) *fixture {
 
 	return &fixture{
 		tunnel:    pb.NewTunnelClient(conn),
+		srv:       tunnelSrv,
 		clientID:  clientID,
 		serverPub: serverPub,
-		secBuf:    secBuf,
 	}
 }
 
@@ -130,6 +123,19 @@ func TestHandlerAuthSuccess(t *testing.T) {
 	code, err := f.attemptHello(t, payload)
 	if code != codes.Unavailable {
 		t.Fatalf("want Unavailable (auth passed, decoy unreachable), got %s: %v", code, err)
+	}
+}
+
+func TestHandlerMalformedTarget(t *testing.T) {
+	f := newFixture(t)
+
+	payload, _, err := crypto.BuildClientHello(f.clientID, "not-a-host-port", sidOne)
+	if err != nil {
+		t.Fatalf("BuildClientHello: %v", err)
+	}
+	code, _ := f.attemptHello(t, payload)
+	if code != codes.Unavailable {
+		t.Fatalf("want Unavailable (malformed target), got %s", code)
 	}
 }
 
@@ -200,8 +206,13 @@ func TestPeerIP(t *testing.T) {
 			want: "203.0.113.10",
 		},
 		{
-			name: "private direct peer (docker proxy), xff wins",
-			ctx:  withXFF(ctxWithPeer("172.18.0.3"), "198.51.100.7, 172.18.0.1"),
+			name: "private direct peer, xff wins",
+			ctx:  withXFF(ctxWithPeer("172.18.0.3"), "198.51.100.7"),
+			want: "198.51.100.7",
+		},
+		{
+			name: "private direct peer, xff chain takes last (proxy-appended) value",
+			ctx:  withXFF(ctxWithPeer("172.18.0.3"), "10.1.1.1, 198.51.100.7"),
 			want: "198.51.100.7",
 		},
 		{
@@ -287,24 +298,8 @@ func TestHandlerSessionBusy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildClientHello: %v", err)
 	}
-	if code, _ := f.attemptHelloFrom(t, payload, "203.0.113.2"); code != codes.ResourceExhausted {
-		t.Fatalf("other session while busy: want ResourceExhausted, got %s", code)
-	}
-
-	if got := f.secBuf.String(); !strings.Contains(got, "possible key sharing") ||
-		!strings.Contains(got, "session busy") {
-		t.Fatalf("security log missing busy entry, got: %q", got)
-	}
-
-	payload, _, err = crypto.BuildClientHello(f.clientID, decoyTarget, sidTwo)
-	if err != nil {
-		t.Fatalf("BuildClientHello: %v", err)
-	}
-	if code, _ := f.attemptHelloFrom(t, payload, "203.0.113.2"); code != codes.ResourceExhausted {
-		t.Fatalf("retry while busy: want ResourceExhausted, got %s", code)
-	}
-	if n := strings.Count(f.secBuf.String(), "session busy"); n != 1 {
-		t.Fatalf("busy log must be throttled to one entry, got %d", n)
+	if code, _ := f.attemptHelloFrom(t, payload, "203.0.113.2"); code != codes.AlreadyExists {
+		t.Fatalf("other session while busy: want AlreadyExists, got %s", code)
 	}
 }
 
@@ -334,8 +329,8 @@ func TestHandlerSessionExpires(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildClientHello: %v", err)
 	}
-	if code, _ := f.attemptHello(t, payload); code != codes.ResourceExhausted {
-		t.Fatalf("while busy: want ResourceExhausted, got %s", code)
+	if code, _ := f.attemptHello(t, payload); code != codes.AlreadyExists {
+		t.Fatalf("while busy: want AlreadyExists, got %s", code)
 	}
 
 	stream1.CloseSend()
@@ -347,5 +342,72 @@ func TestHandlerSessionExpires(t *testing.T) {
 	}
 	if code, _ := f.attemptHello(t, payload); code != codes.Unavailable {
 		t.Fatalf("after lease expiry: want Unavailable (admitted), got %s", code)
+	}
+}
+
+func TestHandlerSessionReleasedOnTargetFailure(t *testing.T) {
+	f := newFixture(t)
+
+	payload, _, err := crypto.BuildClientHello(f.clientID, decoyTarget, sidOne)
+	if err != nil {
+		t.Fatalf("BuildClientHello: %v", err)
+	}
+	if code, _ := f.attemptHello(t, payload); code != codes.Unavailable {
+		t.Fatalf("want Unavailable (target unreachable), got %s", code)
+	}
+
+	f.srv.sessions.mu.Lock()
+	streams := f.srv.sessions.sessions[string(f.clientID.Public().(ed25519.PublicKey))].streams
+	f.srv.sessions.mu.Unlock()
+	if streams != 0 {
+		t.Fatalf("session slot leaked after failed target dial: streams=%d", streams)
+	}
+}
+
+func TestHandlerGoodbye(t *testing.T) {
+	f := newFixture(t)
+	echo := echoTarget(t)
+
+	stream1 := f.openStream(t, echo, sidOne, "203.0.113.1")
+	defer stream1.CloseSend()
+
+	goodbye, _, err := crypto.BuildClientHello(f.clientID, crypto.GoodbyeTarget, sidOne)
+	if err != nil {
+		t.Fatalf("BuildClientHello: %v", err)
+	}
+	if _, err := f.attemptHello(t, goodbye); err != io.EOF {
+		t.Fatalf("goodbye: want clean stream close, got %v", err)
+	}
+
+	payload, _, err := crypto.BuildClientHello(f.clientID, decoyTarget, sidTwo)
+	if err != nil {
+		t.Fatalf("BuildClientHello: %v", err)
+	}
+	if code, _ := f.attemptHello(t, payload); code != codes.Unavailable {
+		t.Fatalf("after goodbye: want Unavailable (admitted), got %s", code)
+	}
+}
+
+func TestHandlerGoodbyeForeignSession(t *testing.T) {
+	f := newFixture(t)
+	echo := echoTarget(t)
+
+	stream1 := f.openStream(t, echo, sidOne, "203.0.113.1")
+	defer stream1.CloseSend()
+
+	goodbye, _, err := crypto.BuildClientHello(f.clientID, crypto.GoodbyeTarget, sidTwo)
+	if err != nil {
+		t.Fatalf("BuildClientHello: %v", err)
+	}
+	if _, err := f.attemptHello(t, goodbye); err != io.EOF {
+		t.Fatalf("goodbye: want clean stream close, got %v", err)
+	}
+
+	payload, _, err := crypto.BuildClientHello(f.clientID, decoyTarget, sidTwo)
+	if err != nil {
+		t.Fatalf("BuildClientHello: %v", err)
+	}
+	if code, _ := f.attemptHello(t, payload); code != codes.AlreadyExists {
+		t.Fatalf("goodbye with foreign session id: want still busy (AlreadyExists), got %s", code)
 	}
 }

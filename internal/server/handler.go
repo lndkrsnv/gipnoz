@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -28,7 +29,6 @@ type TunnelServer struct {
 	replay      *crypto.ReplayGuard
 	rateLimiter *RateLimiter
 	sessions    *sessionRegistry
-	secLog      *slog.Logger
 	dialTimeout time.Duration
 	idleTimeout time.Duration
 }
@@ -40,7 +40,6 @@ type TunnelServerConfig struct {
 	PadMax       int
 	Replay       *crypto.ReplayGuard
 	RateLimiter  *RateLimiter
-	SecLog       *slog.Logger
 	SessionGrace time.Duration
 	DialTimeout  time.Duration
 	IdleTimeout  time.Duration
@@ -60,7 +59,6 @@ func NewTunnelServer(cfg TunnelServerConfig) *TunnelServer {
 		replay:      cfg.Replay,
 		rateLimiter: cfg.RateLimiter,
 		sessions:    newSessionRegistry(cfg.SessionGrace),
-		secLog:      cfg.SecLog,
 		dialTimeout: cfg.DialTimeout,
 		idleTimeout: cfg.IdleTimeout,
 	}
@@ -95,25 +93,29 @@ func (s *TunnelServer) Connect(stream pb.Tunnel_ConnectServer) error {
 
 	keyStr := string(hello.IDPub)
 	sessionID := string(hello.SessionID)
+
+	if hello.Target == crypto.GoodbyeTarget {
+		s.sessions.end(keyStr, sessionID)
+		slog.Info("session closed by client", "client", clientName, "ip", clientIP)
+		return nil
+	}
+
 	admit := s.sessions.admit(keyStr, sessionID, clientIP, time.Now())
 	if admit.busy {
 		slog.Warn("session busy", "ip", clientIP, "client", clientName, "holder_ip", admit.holderIP)
-		if s.secLog != nil && clientIP != admit.holderIP && !s.sessions.busyLoggedRecently(keyStr, time.Now()) {
-			s.secLog.Warn("possible key sharing",
-				"client", clientName, "ip", clientIP, "reason", "session busy",
-				"holder_ip", admit.holderIP,
-			)
-		}
-		return status.Error(codes.ResourceExhausted, "key in use by another device")
+		return status.Error(codes.AlreadyExists, "key in use by another session")
 	}
 	if admit.takeover {
 		slog.Info("new session", "client", clientName, "ip", clientIP)
-		if admit.flaps == flapThreshold && s.secLog != nil {
-			s.secLog.Warn("possible key sharing",
-				"client", clientName, "ip", clientIP, "reason", "session flapping",
-				"flaps", admit.flaps,
-			)
-		}
+	}
+
+	release := sync.OnceFunc(func() {
+		s.sessions.release(keyStr, sessionID, time.Now())
+	})
+	defer release()
+
+	if host, _, err := net.SplitHostPort(hello.Target); err != nil || host == "" {
+		return status.Error(codes.Unavailable, "target unreachable")
 	}
 
 	slog.Info("connecting to target", "addr", hello.Target, "ip", clientIP, "client", clientName)
@@ -153,9 +155,7 @@ func (s *TunnelServer) Connect(stream pb.Tunnel_ConnectServer) error {
 		return status.Error(codes.Internal, "failed to send handshake reply")
 	}
 
-	relay(stream, conn, decCipher, encCipher, s.padMin, s.padMax, s.idleTimeout, func() {
-		s.sessions.release(keyStr, sessionID, time.Now())
-	})
+	relay(stream, conn, decCipher, encCipher, s.padMin, s.padMax, s.idleTimeout, release)
 	return nil
 }
 
@@ -172,8 +172,9 @@ func peerIP(ctx context.Context) string {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if ok {
 		if xff := md.Get("x-forwarded-for"); len(xff) > 0 {
-			if first := strings.TrimSpace(strings.SplitN(xff[0], ",", 2)[0]); first != "" {
-				return first
+			entries := strings.Split(xff[len(xff)-1], ",")
+			if last := strings.TrimSpace(entries[len(entries)-1]); last != "" {
+				return last
 			}
 		}
 	}

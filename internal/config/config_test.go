@@ -84,3 +84,29 @@ func TestLoadMissingFile(t *testing.T) {
 		t.Fatal("expected error for missing config file")
 	}
 }
+
+func TestRejectsInvalidValues(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"client fingerprint", "tls:\n  fingerprint: firefoxx\n"},
+		{"client padding range", "padding:\n  min: 300\n  max: 16\n"},
+		{"client negative timeout", "timeouts:\n  idle_seconds: -1\n"},
+		{"server padding range", "padding:\n  min: 300\n  max: 16\n"},
+		{"server negative rate limit", "rate_limit:\n  max_streams_per_ip: -1\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.name[:6] == "client" {
+				_, err = ParseClient([]byte(tc.content))
+			} else {
+				_, err = LoadServer(writeTemp(t, tc.content))
+			}
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}

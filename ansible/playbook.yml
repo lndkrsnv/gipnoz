@@ -1,0 +1,258 @@
+- name: bootstrap gipnoz vm
+  hosts: all
+  become: true
+
+  vars:
+    gipnoz_repo: lndkrsnv/gipnoz
+
+  tasks:
+    - name: validate variables
+      ansible.builtin.assert:
+        that:
+          - gipnoz_channel in ["stable", "alpha"]
+          - admin_user | length > 0
+          - lookup("file", admin_ssh_pubkey | expanduser, errors="ignore") | length > 0
+        fail_msg: >-
+          check group_vars/all.yml: admin_user must be set,
+          admin_ssh_pubkey must point to a readable public key on this machine,
+          gipnoz_channel must be "stable" or "alpha"
+
+    - name: upgrade all packages
+      ansible.builtin.apt:
+        upgrade: dist
+        update_cache: true
+      register: apt_upgrade
+      until: apt_upgrade is succeeded
+      retries: 12
+      delay: 10
+
+    - name: install base packages
+      ansible.builtin.apt:
+        name: [curl, unzip, ufw, fail2ban, unattended-upgrades, ca-certificates, python3-debian]
+        state: present
+
+    - name: create admin user with locked password
+      ansible.builtin.user:
+        name: "{{ admin_user }}"
+        shell: /bin/bash
+        groups: sudo
+        append: true
+        password: "!"
+
+    - name: create ssh directory for admin user
+      ansible.builtin.file:
+        path: "/home/{{ admin_user }}/.ssh"
+        state: directory
+        owner: "{{ admin_user }}"
+        group: "{{ admin_user }}"
+        mode: "0700"
+
+    - name: authorize ssh key for admin user
+      ansible.builtin.copy:
+        content: "{{ lookup('file', admin_ssh_pubkey | expanduser) }}\n"
+        dest: "/home/{{ admin_user }}/.ssh/authorized_keys"
+        owner: "{{ admin_user }}"
+        group: "{{ admin_user }}"
+        mode: "0600"
+
+    - name: grant passwordless sudo
+      ansible.builtin.copy:
+        content: "{{ admin_user }} ALL=(ALL) NOPASSWD:ALL\n"
+        dest: /etc/sudoers.d/{{ admin_user }}
+        owner: root
+        group: root
+        mode: "0440"
+        validate: /usr/sbin/visudo -cf %s
+
+    - name: lock root password
+      ansible.builtin.user:
+        name: root
+        password_lock: true
+
+    - name: harden sshd
+      ansible.builtin.copy:
+        content: |
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+          MaxAuthTries 3
+        dest: /etc/ssh/sshd_config.d/00-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/sbin/sshd -t -f %s
+      notify: restart ssh
+
+    - name: set firewall defaults
+      ansible.builtin.command: ufw default {{ item.policy }} {{ item.direction }}
+      loop:
+        - { policy: deny, direction: incoming }
+        - { policy: allow, direction: outgoing }
+      changed_when: false
+
+    - name: allow ssh and web ports
+      ansible.builtin.command: ufw allow {{ item }}
+      loop: ["22/tcp", "80/tcp", "443/tcp", "443/udp"]
+      changed_when: false
+
+    - name: enable firewall
+      ansible.builtin.command: ufw --force enable
+      changed_when: false
+
+    - name: configure fail2ban sshd jail
+      ansible.builtin.copy:
+        content: |
+          [DEFAULT]
+          bantime = 1h
+          backend = systemd
+
+          [sshd]
+          enabled = true
+        dest: /etc/fail2ban/jail.local
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart fail2ban
+
+    - name: enable fail2ban service
+      ansible.builtin.service:
+        name: fail2ban
+        enabled: true
+        state: started
+
+    - name: enable automatic security upgrades
+      ansible.builtin.copy:
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: install docker apt key
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: add docker apt repository
+      ansible.builtin.deb822_repository:
+        name: docker
+        types: deb
+        uris: "https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}"
+        suites: "{{ ansible_facts['distribution_release'] }}"
+        components: stable
+        architectures: amd64
+        signed_by: /etc/apt/keyrings/docker.asc
+        state: present
+
+    - name: install docker
+      ansible.builtin.apt:
+        name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+        state: present
+        update_cache: true
+
+    - name: enable docker service
+      ansible.builtin.service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: add admin user to docker group
+      ansible.builtin.user:
+        name: "{{ admin_user }}"
+        groups: docker
+        append: true
+
+    - name: query gipnoz releases
+      ansible.builtin.uri:
+        url: >-
+          https://api.github.com/repos/{{ gipnoz_repo }}/releases
+          {%- if gipnoz_channel == "stable" %}/latest{% else %}?per_page=30{% endif %}
+        return_content: true
+      register: release_info
+      delegate_to: localhost
+      become: false
+
+    - name: resolve stable release tag
+      ansible.builtin.set_fact:
+        gipnoz_tag: "{{ release_info.json.tag_name }}"
+      when: gipnoz_channel == "stable"
+
+    - name: resolve alpha release tag
+      ansible.builtin.set_fact:
+        gipnoz_tag: >-
+          {{ release_info.json
+             | selectattr("prerelease")
+             | selectattr("tag_name", "search", "alpha")
+             | map(attribute="tag_name") | list | first }}
+      when: gipnoz_channel == "alpha"
+
+    - name: fail when no matching release exists
+      ansible.builtin.assert:
+        that:
+          - gipnoz_tag is defined
+          - gipnoz_tag | length > 0
+        fail_msg: "no {{ gipnoz_channel }} release found in {{ gipnoz_repo }}"
+
+    - name: download server bundle
+      ansible.builtin.get_url:
+        url: https://github.com/{{ gipnoz_repo }}/releases/download/{{ gipnoz_tag }}/gipnoz-server-{{ gipnoz_tag }}.zip
+        dest: /tmp/gipnoz-server-{{ gipnoz_tag }}.zip
+        mode: "0644"
+      delegate_to: localhost
+      become: false
+
+    - name: unpack bundle to /opt
+      ansible.builtin.unarchive:
+        src: /tmp/gipnoz-server-{{ gipnoz_tag }}.zip
+        dest: /opt
+
+    - name: move bundle into place
+      ansible.builtin.command:
+        cmd: mv /opt/server /opt/gipnoz
+        creates: /opt/gipnoz
+
+    - name: hand bundle to admin user
+      ansible.builtin.file:
+        path: /opt/gipnoz
+        owner: "{{ admin_user }}"
+        group: "{{ admin_user }}"
+        recurse: true
+
+    - name: verify compose file parses
+      ansible.builtin.command:
+        cmd: docker compose -f /opt/gipnoz/docker-compose.yaml config --quiet
+      changed_when: false
+
+  handlers:
+    - name: restart ssh
+      ansible.builtin.service:
+        name: ssh
+        state: restarted
+
+    - name: restart fail2ban
+      ansible.builtin.service:
+        name: fail2ban
+        state: restarted
+
+- name: reboot and confirm hardened access
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_user: "{{ admin_user }}"
+
+  tasks:
+    - name: reboot the vm and wait until it is back
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+
+    - name: report success
+      ansible.builtin.debug:
+        msg: >-
+          vm is ready. only way in: ssh {{ admin_user }}@{{ ansible_host | default(inventory_hostname) }}.
+          bundle: /opt/gipnoz ({{ gipnoz_tag }}) — copy server.example.yaml to server.yaml,
+          set your keys, set DOMAIN in docker-compose.yaml, then: docker compose up -d

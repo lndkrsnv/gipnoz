@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,7 +175,7 @@ func TestHandleConnDirectRouting(t *testing.T) {
 	tunnel := bufconnTunnel(t, newTunnelServer(t, clientID, serverID))
 
 	serverPub := serverID.Public().(ed25519.PublicKey)
-	router := routing.New(routing.Config{Mode: routing.ModeProxyOnly})
+	router := routing.New(routing.Config{Mode: routing.ModeDirectExceptProxy})
 	c := newClient(t, tunnel, clientID, serverPub, router)
 
 	p1, p2 := net.Pipe()
@@ -246,5 +249,260 @@ func TestHandleConnRedialAfterTimeout(t *testing.T) {
 	}
 	if dials != 2 {
 		t.Fatalf("want 2 dials (initial + redial), got %d", dials)
+	}
+}
+
+func TestCloseStopsHandleConn(t *testing.T) {
+	echo := echoTarget(t)
+	clientID, serverID := newTestPair(t)
+	serverPub := serverID.Public().(ed25519.PublicKey)
+
+	lis := bufconn.Listen(1024 * 1024)
+	grpcSrv := grpc.NewServer()
+	pb.RegisterTunnelServer(grpcSrv, newTunnelServer(t, clientID, serverID))
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	dials := 0
+	dial := func() (pb.TunnelClient, *grpc.ClientConn, error) {
+		dials++
+		conn, err := grpc.NewClient("passthrough:///bufnet",
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return lis.DialContext(ctx)
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		return pb.NewTunnelClient(conn), conn, nil
+	}
+	c, err := New(dial, clientID, serverPub, testSessionID, 16, 256, nil, 2*time.Second)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p1, p2 := net.Pipe()
+	defer p2.Close()
+	if err := p2.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		c.HandleConn(p1, echo)
+		close(done)
+	}()
+
+	msg := []byte("ping before close")
+	go func() { _, _ = p2.Write(msg) }()
+	if _, err := io.ReadFull(p2, make([]byte, len(msg))); err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+
+	c.Close()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HandleConn did not finish after Close")
+	}
+
+	if err := c.redial(c.generation); !errors.Is(err, errClientClosed) {
+		t.Fatalf("redial after Close: want errClientClosed, got %v", err)
+	}
+	if dials != 1 {
+		t.Fatalf("want 1 dial, got %d", dials)
+	}
+}
+
+func TestCloseSendsGoodbye(t *testing.T) {
+	echo := echoTarget(t)
+	clientID, serverID := newTestPair(t)
+	serverPub := serverID.Public().(ed25519.PublicKey)
+	tunnel := bufconnTunnel(t, newTunnelServer(t, clientID, serverID))
+
+	dial := func() (pb.TunnelClient, *grpc.ClientConn, error) {
+		return tunnel, nil, nil
+	}
+	c1, err := New(dial, clientID, serverPub, []byte("aaaaaaaaaaaaaaaa"), 16, 256, nil, 2*time.Second)
+	if err != nil {
+		t.Fatalf("New c1: %v", err)
+	}
+
+	_, _, _, stop1, err := c1.openStream(echo)
+	if err != nil {
+		t.Fatalf("c1 openStream: %v", err)
+	}
+	defer stop1()
+
+	c1.Close()
+
+	c2, err := New(dial, clientID, serverPub, []byte("bbbbbbbbbbbbbbbb"), 16, 256, nil, 2*time.Second)
+	if err != nil {
+		t.Fatalf("New c2: %v", err)
+	}
+	defer c2.Close()
+
+	_, _, _, stop2, err := c2.openStream(echo)
+	if err != nil {
+		t.Fatalf("c2 openStream after goodbye: %v", err)
+	}
+	defer stop2()
+}
+
+func TestHandleConnSessionBusyEmitsError(t *testing.T) {
+	echo := echoTarget(t)
+	clientID, serverID := newTestPair(t)
+	serverPub := serverID.Public().(ed25519.PublicKey)
+	tunnel := bufconnTunnel(t, newTunnelServer(t, clientID, serverID))
+
+	dial := func() (pb.TunnelClient, *grpc.ClientConn, error) {
+		return tunnel, nil, nil
+	}
+	holder, err := New(dial, clientID, serverPub, []byte("aaaaaaaaaaaaaaaa"), 16, 256, nil, 2*time.Second)
+	if err != nil {
+		t.Fatalf("New holder: %v", err)
+	}
+	defer holder.Close()
+	_, _, _, stop, err := holder.openStream(echo)
+	if err != nil {
+		t.Fatalf("holder openStream: %v", err)
+	}
+	defer stop()
+
+	c, err := New(dial, clientID, serverPub, []byte("bbbbbbbbbbbbbbbb"), 16, 256, nil, 2*time.Second)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer c.Close()
+
+	var statuses []string
+	c.SetStatusHandler(func(status, detail string) {
+		statuses = append(statuses, status+": "+detail)
+	})
+
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	c.HandleConn(p1, echo)
+
+	if len(statuses) != 1 || !strings.Contains(statuses[0], StatusError) ||
+		!strings.Contains(statuses[0], "key in use by another session") {
+		t.Fatalf("want one error status with the lease rejection, got %v", statuses)
+	}
+}
+
+func TestHandleConnTargetUnreachableNoStatus(t *testing.T) {
+	clientID, serverID := newTestPair(t)
+	serverPub := serverID.Public().(ed25519.PublicKey)
+	tunnel := bufconnTunnel(t, newTunnelServer(t, clientID, serverID))
+	c := newClient(t, tunnel, clientID, serverPub, nil)
+
+	var statuses []string
+	c.SetStatusHandler(func(status, detail string) {
+		statuses = append(statuses, status+": "+detail)
+	})
+
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	c.HandleConn(p1, "127.0.0.1:1")
+
+	if len(statuses) != 0 {
+		t.Fatalf("target unreachable must not emit a status, got %v", statuses)
+	}
+}
+
+func TestCloseStopsIdleDirectConn(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("blackhole listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+
+	clientID, serverID := newTestPair(t)
+	serverPub := serverID.Public().(ed25519.PublicKey)
+	tunnel := bufconnTunnel(t, newTunnelServer(t, clientID, serverID))
+	router := routing.New(routing.Config{Mode: routing.ModeDirectExceptProxy})
+	c := newClient(t, tunnel, clientID, serverPub, router)
+
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	handled := make(chan struct{})
+	go func() {
+		c.HandleConn(p1, ln.Addr().String())
+		close(handled)
+	}()
+
+	var serverSide net.Conn
+	select {
+	case serverSide = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("direct connection was not established")
+	}
+	defer serverSide.Close()
+
+	start := time.Now()
+	c.Close()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Close took %v with an idle direct connection", elapsed)
+	}
+
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HandleConn did not finish after Close")
+	}
+}
+
+func TestProtectorAppliedToDirectDial(t *testing.T) {
+	echo := echoTarget(t)
+	clientID, serverID := newTestPair(t)
+	tunnel := bufconnTunnel(t, newTunnelServer(t, clientID, serverID))
+
+	serverPub := serverID.Public().(ed25519.PublicKey)
+	router := routing.New(routing.Config{Mode: routing.ModeDirectExceptProxy})
+	c := newClient(t, tunnel, clientID, serverPub, router)
+
+	var calls atomic.Int32
+	SetProtector(func(fd uintptr) bool {
+		calls.Add(1)
+		return true
+	})
+	t.Cleanup(func() { SetProtector(nil) })
+
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	go c.HandleConn(p1, echo)
+
+	if err := p2.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+
+	msg := []byte("hello protected direct")
+	go func() { _, _ = p2.Write(msg) }()
+
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(p2, buf); err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+	if !bytes.Equal(buf, msg) {
+		t.Fatalf("echo mismatch: got %q, want %q", buf, msg)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("protector was not called for direct dial")
 	}
 }
