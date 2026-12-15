@@ -6,7 +6,7 @@ It does NOT configure gipnoz itself this is your manual steps over SSH afterward
 
 ## What it does
 
-- upgrades all packages, installs curl/unzip/ufw/fail2ban/unattended-upgrades
+- upgrades all packages, installs curl/unzip/ufw/fail2ban/unattended-upgrades/neovim
 - creates a sudo admin user with your SSH public key and passwordless sudo
 - locks the root password, disables SSH for root completely
 - hardens sshd
