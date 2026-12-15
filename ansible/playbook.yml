@@ -28,7 +28,7 @@
 
     - name: install base packages
       ansible.builtin.apt:
-        name: [curl, unzip, ufw, fail2ban, unattended-upgrades, ca-certificates, python3-debian]
+        name: [curl, unzip, ufw, fail2ban, unattended-upgrades, ca-certificates, python3-debian, neovim]
         state: present
 
     - name: create admin user with locked password
@@ -244,6 +244,8 @@
 
   vars:
     ansible_user: "{{ admin_user }}"
+    ansible_host: "{{ vm_ip }}"
+    ansible_ssh_private_key_file: "{{ admin_ssh_private_key }}"
 
   tasks:
     - name: reboot the vm and wait until it is back
